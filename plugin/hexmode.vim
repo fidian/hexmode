@@ -88,9 +88,9 @@ function! s:Toggle(fresh, opts, force)
     endtry
 endfunction
 
-" Old versions of Vim don't do this when all lines are replaced.
+" Before Vim 8.1.0360, this doesn't happen when all lines are replaced.
 function! s:UpdateDiff()
-    if &l:diff
+    if &l:diff && !has('nvim') && !has('patch-8.1.0360')
         diffupdate
     endif
 endfunction

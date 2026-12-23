@@ -62,6 +62,7 @@ jobs:
       - name: Show crashes
         if: failure()
         run: |
+          set +e
           here=$PWD
           cd "$(mktemp -d)"
           sed -n "/^check 'vimdiff (#39)'/,/^VIM/p" "$here/test/cases" | sed '1d;$d' > all.vim
@@ -72,11 +73,6 @@ jobs:
               vim -Nu NONE -es -i NONE -n --cmd 'set encoding=utf-8' --cmd "source $here/test/helper.vim" "$@" -c 'qa!' < /dev/null
               echo "exit code $?"
           }
-          for ((i = 1; i <= $(wc -l < all.vim); i++)); do
-              head -n "$i" all.vim > k.vim
-              tail -n 1 k.vim
-              run --cmd "source $here/plugin/hexmode.vim" -d -b file original -S k.vim
-          done
           echo "Without the plugin"
           cat > plain.vim <<'VIM'
           %!xxd
@@ -89,6 +85,13 @@ jobs:
           2wincmd w
           1diffget
           VIM
+          run -d -b file original -S plain.vim
+          echo "Only one change"
+          printf 'call setline(1, "a")\ndiffupdate\n' > plain.vim
+          run -d file original -S plain.vim
+          printf 'call setline(1, "a")\ndiffupdate\ndiffupdate\n' > plain.vim
+          run -d -b file original -S plain.vim
+          printf 'redraw\n%%!xxd\nredraw\ndiffupdate\ncall setline(1, "a")\ndiffupdate\n' > plain.vim
           run -d -b file original -S plain.vim
       - run: brew install neovim
       - run: VIM_BIN=nvim test/test
