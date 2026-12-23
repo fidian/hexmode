@@ -22,6 +22,8 @@ user must remember how to run the filter, must remember to convert
 back from hex before saving, cannot convert read-only files without
 warnings, and more.
 
+The plugin needs Vim 7.4 or Neovim 0.5, or newer versions.
+
 The hexmode plugin improves the use of xxd to edit hex files by
 adding a mapping and command to easily toggle back and forth between
 hex and non-hex mode, and automating tasks like converting back from
@@ -36,6 +38,16 @@ USAGE AND MAPPINGS                          *HexmodeUsageAndMappings*
 Use this command to toggle xxd on and off
 >
     :Hexmode
+<
+Leaving hex mode fails when a line has wrong hex digits or a wrong
+position.  With a ! it skips those mistakes and fills gaps with zeros.
+>
+    :Hexmode!
+<
+It only changes the current window.  To compare files as hex, start
+with "vim -d -b file1 file2", or use this in diff mode:
+>
+    :windo Hexmode
 <
 Place the following into your vimrc to enable hexmode using
 Control-H.  Be aware that <C-H> is already a defined command, so
@@ -62,10 +74,34 @@ The value becomes part of a shell command.  Files that are opened with
 options that xxd can't reverse, such as -e or -l, can be viewed but not
 saved.
 
+                                            *g:hexmode_highlight*
+The byte under the cursor or in the visual selection is highlighted in
+the other column.  To turn that off:
+>
+    let g:hexmode_highlight = 0
+<
+                                            *hl-HexmodeByte*
+To change the color:
+>
+    highlight link HexmodeByte Search
+<
 Change the hex digits; changes in the text column are ignored.  Change
 bytes in place, because every line starts with its position in the file.
-If the conversion fails, the file is not written.  'undofile' is turned
-off for buffers that were in hex mode.
+You can add and delete bytes at the end of the file.
+
+If a line has wrong digits or a wrong position, the file is not written.
+Use ":w!" to write it anyway.
+
+":w" always writes the real bytes.  A range such as ":1,5w file" and a
+pipe such as ":w !command" use the hex dump as text, so don't use
+":w !sudo tee %".  Also don't use ":noautocmd w".
+
+After a crash, recover with "vim -b -r file".
+
+Compressed files that the gzip plugin handles are not shown as hex.
+Files inside of archives and remote files can only be viewed as hex.
+Encrypted files can't be shown as hex.  'undofile' is turned off for
+buffers that were in hex mode, and saving removes manual folds.
 
 =====================================================================
 DEVELOPMENT                                      *HexmodeDevelopment*

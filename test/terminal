@@ -1,0 +1,262 @@
+#!/usr/bin/env python3
+"""Tests typing in Vim, with a real terminal.
+
+VIM_BIN - The editor to test, such as "nvim". Defaults to "vim".
+PLUGIN  - The plugin to test. Defaults to the one in this repository.
+"""
+
+import concurrent.futures
+import fcntl
+import os
+import pty
+import select
+import signal
+import struct
+import subprocess
+import sys
+import tempfile
+import termios
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+VIM = os.environ.get('VIM_BIN', 'vim')
+PLUGIN = os.environ.get('PLUGIN', os.path.join(HERE, '../plugin/hexmode.vim'))
+ORIGINAL = b'\x89PNG\r\n\x1a\n\0\xff\xfe\xd9\x9f \nabc\nno eol, and more than two lines'
+CHANGED = b'AP' + ORIGINAL[2:]
+ESC = '\x1b'
+
+
+class Vim:
+    def __init__(self, directory, *arguments):
+        self.directory = directory
+        self.output = b''
+        self.count = 0
+        environment = dict(os.environ, HOME=directory, TERM='xterm', XDG_CONFIG_HOME=directory,
+                           XDG_STATE_HOME=directory, XDG_DATA_HOME=directory)
+        command = [VIM, '-Nu', 'NONE', '-i', 'NONE', '--cmd', 'set encoding=utf-8 directory=.',
+                   '--cmd', 'source ' + PLUGIN] + list(arguments)
+        self.pid, self.terminal = pty.fork()
+        if self.pid == 0:
+            os.chdir(directory)
+            os.execvpe(VIM, command, environment)
+        fcntl.ioctl(self.terminal, termios.TIOCSWINSZ, struct.pack('HHHH', 24, 100, 0, 0))
+        self.read(0.2)
+        self.get('1')
+
+    def read(self, seconds):
+        end = time.time() + seconds
+        while time.time() < end:
+            if select.select([self.terminal], [], [], 0.05)[0]:
+                try:
+                    self.output += os.read(self.terminal, 65536)
+                except OSError:
+                    return
+
+    def type(self, *keys):
+        for item in keys:
+            os.write(self.terminal, item.encode())
+            self.read(0.25)
+
+    def get(self, expression):
+        """Ask Vim for the value of an expression."""
+        self.count += 1
+        path = os.path.join(self.directory, 'value%d' % self.count)
+        self.type(':call writefile([string(%s)], "%s")\r' % (expression, os.path.basename(path)))
+        for index in range(100):
+            if os.path.exists(path) and os.path.getsize(path):
+                with open(path) as handle:
+                    return handle.read().strip().strip("'")
+            self.read(0.05)
+            if index % 20 == 19:
+                # There was a hit-enter prompt or an interrupt.
+                self.type('\r:call writefile([string(%s)], "%s")\r' % (expression, os.path.basename(path)))
+        raise AssertionError('no answer for %s: %r' % (expression, self.output[-100:]))
+
+    def is_hex(self, start):
+        """Check that the buffer shows a hex dump with these first digits."""
+        state = '%s %s %s %s' % (self.get('getline(1)[match(getline(1), ": ") + 2 :][:3]'),
+                                 self.get('get(b:, "editHex")'), self.get('&ft'), self.get('&ma'))
+        equal('hex dump', start + ' 1 xxd 1', state)
+
+    def kill(self):
+        os.kill(self.pid, signal.SIGKILL)
+
+    def close(self):
+        try:
+            self.kill()
+        except OSError:
+            pass
+        os.waitpid(self.pid, 0)
+        os.close(self.terminal)
+
+
+def equal(what, expected, actual):
+    if expected != actual:
+        raise AssertionError('%s: expected %.60r but got %.60r' % (what, expected, actual))
+
+
+def content(directory, name='file'):
+    with open(os.path.join(directory, name), 'rb') as handle:
+        return handle.read()
+
+
+# Changes the first two bytes from "89 50" to "41 50".
+CHANGE = '1G0f:lR 4150' + ESC
+
+TESTS = []
+
+
+def test(name, *arguments):
+    def add(function):
+        TESTS.append((name, arguments, function))
+        return function
+    return add
+
+
+@test('type a change, :w and undo', '-b', 'file')
+def _(vim, directory):
+    vim.is_hex('8950')
+    vim.type(CHANGE, ':w\r')
+    vim.get('1')
+    equal('file', CHANGED, content(directory))
+    vim.is_hex('4150')
+    vim.type('u')
+    vim.is_hex('8950')
+    vim.type(':w\r')
+    vim.get('1')
+    equal('undone', ORIGINAL, content(directory))
+    vim.type('u', ':w\r')
+    vim.is_hex('8950')
+    equal('undone again', ORIGINAL, content(directory))
+    vim.type(CHANGE, 'ZZ')
+    vim.read(1)
+    equal('ZZ', CHANGED, content(directory))
+
+
+@test('the hex dump returns after a failed write', '-b', 'file')
+def _(vim, directory):
+    vim.type(CHANGE, ':w none/file\r', '\r')
+    vim.is_hex('4150')
+    equal('modified', '1', vim.get('&modified'))
+    vim.type('u')
+    vim.is_hex('8950')
+
+
+@test('answer no when the file changed', '-b', 'file')
+def _(vim, directory):
+    vim.type(CHANGE)
+    with open(os.path.join(directory, 'file'), 'wb') as handle:
+        handle.write(b'other content')
+    os.utime(os.path.join(directory, 'file'), (1, 1))
+    vim.type(':set noautoread\r', ':w\r', 'n', '\r')
+    equal('file', b'other content', content(directory))
+    vim.is_hex('4150')
+
+
+# With :silent!, errors don't stop Vim from writing.
+def silent(command, change, setup):
+    def run(vim, directory):
+        vim.type(change, setup, ':silent! ' + command + '\r')
+        if command != 'wqall':
+            vim.get('1')
+        equal('file', ORIGINAL, content(directory))
+        if os.path.exists(os.path.join(directory, 'other')):
+            equal('other', b'', content(directory, 'other'))
+    return run
+
+
+for item in ('w', 'w!', 'wall', 'wqall', 'w! other', '1,2w! file', '1,2w >> file', 'w >> file', 'w! >> other'):
+    test('silent! %s without xxd' % item, '-b', 'file')(silent(item, CHANGE, ':set shell=/bin/sh | let $PATH = "/none"\r'))
+for item in ('w', 'wall', 'w other', 'w >> file'):
+    test('silent! %s with a mistake' % item, '-b', 'file')(silent(item, CHANGE.replace('4150', '89zz'), ''))
+
+
+@test('the highlight follows the cursor and the selection (#41)', '-b', 'file')
+def _(vim, directory):
+    pattern = 'join(map(getmatches(), "v:val.pattern"))'
+    start = int(vim.get('match(getline(1), ": ")')) + 2
+    text = int(vim.get('strlen(getline(1))')) - 16
+    lines = r'\%%%dl\%%>%dc\%%<%dc.'
+    vim.type('1G0%dl' % start)
+    equal('cursor', lines % (1, text, text + 2), vim.get(pattern))
+    vim.type('2l')
+    equal('next byte', lines % (1, text + 1, text + 3), vim.get(pattern))
+    vim.type(':xnoremap <expr> q Save()\r')
+    vim.type(':function! Save()\rcall writefile(map(getmatches(), "v:val.pattern"), "selection")\r'
+             'return ""\rendfunction\r')
+    vim.type('1G0%dlv3l' % start, 'q', ESC)
+    equal('selection', lines % (1, text, text + 3), content(directory, 'selection').decode().strip())
+    vim.type('1G0%dlvj' % (start + 5), 'q', ESC)
+    equal('two lines', lines % (1, text + 2, text + 17) + r'\|' + lines % (2, text, text + 4),
+          content(directory, 'selection').decode().strip())
+    vim.type('1G0%dl\x16jl' % (start + 5), 'q', ESC)
+    equal('block', lines % (1, text + 2, text + 4) + r'\|' + lines % (2, text + 2, text + 4),
+          content(directory, 'selection').decode().strip())
+    vim.type(':new\r')
+    equal('other buffer', '', vim.get(pattern))
+
+
+@test('recover after a crash', '-b', 'file')
+def _(vim, directory):
+    vim.type(CHANGE, ':preserve\r')
+    vim.kill()
+    time.sleep(0.2)
+    again = Vim(directory, '-b', '-r', 'file')
+    try:
+        again.type('\r', '\r')
+        again.is_hex('4150')
+        again.type(':w! copy\r', '\r')
+        equal('recovered', CHANGED, content(directory, 'copy'))
+    finally:
+        again.close()
+
+
+@test('recover after a crash without -b', 'file')
+def _(vim, directory):
+    vim.type(':Hexmode\r', CHANGE, ':preserve\r')
+    vim.kill()
+    time.sleep(0.2)
+    again = Vim(directory, '-r', 'file')
+    try:
+        again.type('\r', '\r')
+        equal('hex dump', ': 4150', again.get('matchstr(getline(1), ": ....")'))
+        again.type(':w\r', '\r')
+        again.get('1')
+        equal('file', ORIGINAL, content(directory))
+    finally:
+        again.close()
+
+
+def run(item):
+    name, arguments, function = item
+    with tempfile.TemporaryDirectory() as directory:
+        with open(os.path.join(directory, 'file'), 'wb') as handle:
+            handle.write(ORIGINAL)
+        vim = Vim(directory, *arguments)
+        try:
+            function(vim, directory)
+        except (AssertionError, OSError) as error:
+            return '%s: %s' % (name, error)
+        finally:
+            vim.close()
+    return None
+
+
+def run_alone(index):
+    """Run in a separate process, because forking doesn't work with threads."""
+    process = subprocess.run([sys.executable, os.path.abspath(__file__), str(index)],
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    if process.returncode:
+        print('FAIL: ' + process.stdout.decode().strip())
+    return process.returncode
+
+
+if len(sys.argv) > 1:
+    failure = run(TESTS[int(sys.argv[1])])
+    if failure:
+        print(failure)
+    sys.exit(1 if failure else 0)
+with concurrent.futures.ThreadPoolExecutor(8) as pool:
+    failures = sum(1 for code in pool.map(run_alone, range(len(TESTS))) if code)
+print('%d terminal tests pass\n%d terminal tests failed' % (len(TESTS) - failures, failures))
+sys.exit(1 if failures else 0)

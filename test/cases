@@ -1,0 +1,962 @@
+#!/usr/bin/env bash
+
+# Tests editing in hex mode. Every case is a Vim script, which runs in a new
+# directory. "file" has the same bytes as "original".
+#
+# VIM_BIN - The editor to test, such as "nvim". Defaults to "vim".
+# PLUGIN  - The plugin to test. Defaults to the one in this repository.
+# $1      - Only run the cases that have this in the description.
+
+cd "${0%/*}" || exit 1
+here=$PWD
+VIM_BIN=${VIM_BIN:-vim}
+PLUGIN=${PLUGIN:-$here/../plugin/hexmode.vim}
+only=${1:-}
+pass=0
+fail=0
+top=$(mktemp -d)
+trap 'rm -rf "$top"' EXIT
+
+# Swap files, undo files, and settings of the user must not matter.
+export HOME=$top XDG_CONFIG_HOME=$top/config XDG_STATE_HOME=$top/state XDG_DATA_HOME=$top/data
+
+# macOS doesn't have this command.
+command -v timeout > /dev/null || timeout() { shift; "$@"; }
+
+# Usage: new DIRECTORY
+new() {
+    mkdir "$1" && cd "$1" || exit 1
+    # Not valid UTF-8, has CR LF, LF, NUL, a space before LF, and does not end in
+    # a newline.
+    printf '\x89PNG\r\n\x1a\n\0\xff\xfe\xd9\x9f \nabc\nno eol, and more than two lines' > original
+    cp original file
+}
+
+result() {
+    if [[ "$2" -eq 0 ]]; then
+        pass=$((pass + 1))
+    else
+        echo "FAIL: $1"
+        [[ ! -s log ]] || tail -n 5 log | cut -c 1-500
+        fail=$((fail + 1))
+    fi
+}
+
+# Usage: check DESCRIPTION [VIM_ARGUMENTS...] <<< SCRIPT
+# Runs the script BEFORE before the plugin is loaded.
+count=0
+check() {
+    local name=$1 line ended=0
+    shift
+    skipped=1
+    [[ "$name" == *"$only"* ]] || return 1
+    skipped=0
+    count=$((count + 1))
+    new "$top/$count"
+    cat > script.vim
+    echo "${BEFORE:-}" > before.vim
+    local command=("$VIM_BIN" -Nu NONE -es)
+    if [[ -n "${VIMRC:-}" ]]; then
+        # The plugins that come with Vim don't expect Ex mode.
+        command=(python3 -c 'import pty, sys; pty.spawn(sys.argv[1:])' "$VIM_BIN" -Nu "$VIMRC"
+            --cmd 'set cmdheight=15 nomore')
+    fi
+    TERM=xterm timeout 10 "${command[@]}" -i NONE -n --cmd 'set encoding=utf-8' \
+        --cmd "source $here/helper.vim" --cmd 'source before.vim' --cmd "source $PLUGIN" \
+        "$@" -S script.vim -c 'qa!' < /dev/null &> log
+    if [[ -f out ]]; then
+        while IFS= read -r line; do
+            case $line in
+                pass) pass=$((pass + 1)) ;;
+                end) ended=1 ;;
+                *) fail=$((fail + 1)); echo "FAIL: $name: ${line#FAIL }" ;;
+            esac
+        done < out
+    fi
+    [[ $ended -eq 1 ]]
+    result "$name: Vim did not run or did not end normally" $?
+}
+
+# Usage: same DESCRIPTION [FILE] [EXPECTED]
+same() {
+    [[ $skipped -eq 0 ]] || return
+    cmp -s "${3:-original}" "${2:-file}"
+    result "$1" $?
+}
+
+# Creates the file "changed", which is what the function Change makes.
+changed() {
+    [[ $skipped -eq 0 ]] || return
+    { printf 'AP'; tail -c +3 original; } > changed
+    same "$1" "${2:-file}" changed
+}
+
+
+### Saving
+
+check 'edit and :w' -b file <<'VIM'
+call IsHex('opened')
+call Change('8950', '4150')
+call Equal('modified', 1, &modified)
+write
+call Equal('not modified after :w', 0, &modified)
+call IsHex('after :w', '4150 4e47')
+VIM
+changed 'edit and :w'
+
+check ':w otherfile' -b file <<'VIM'
+call Change('8950', '4150')
+write other
+call Equal('still modified', 1, &modified)
+call Equal('file name', 'file', bufname('%'))
+call IsHex('after :w other', '4150')
+VIM
+same ':w otherfile keeps the file'
+changed ':w otherfile' other
+
+for command in wq x 'wq!' 'x!' wqall xall 'exit' 'saveas other | q'; do
+    check ":$command" -b file <<VIM
+call Change('8950', '4150')
+$command
+call Result('FAIL did not quit')
+VIM
+    if [[ "$command" == saveas* ]]; then
+        same ":$command keeps the file"
+        changed ":$command" other
+    else
+        changed ":$command"
+    fi
+done
+
+check ':update and :x without a change' -b file <<'VIM'
+let time = getftime('file')
+update
+call IsHex('after :update')
+x
+VIM
+same ':update and :x without a change'
+
+check 'append a line and delete a line at the end' -b file <<'VIM'
+let position = matchstr(getline('$'), '^\x\+')
+$delete _
+write
+call Equal('shorter', (line('$')) * 16, getfsize('file'))
+call append('$', position . ': 4142')
+write
+call Equal('longer', (line('$') - 1) * 16 + 2, getfsize('file'))
+VIM
+
+check ':w >>file' -b file <<'VIM'
+write! >> other
+call IsHex('after appending')
+write >> other
+VIM
+[[ $skipped -eq 1 ]] || { cat original original > twice; same ':w >>file adds the real content' other twice; }
+
+check 'a range must not replace the file' -b file <<'VIM'
+call Equal('has an error', 1, Error('1,2write! file') !=# '')
+call Equal('append has an error', 1, Error('1,2write >> file') !=# '')
+call IsHex('after refusing')
+1,2write part
+call Equal('a range in another file is text', getline(1, 2), readfile('part'))
+VIM
+same 'a range must not replace the file'
+
+for options in 'autowrite' 'autowriteall'; do
+    check "$options" -b file <<VIM
+set nohidden $options
+call Change('8950', '4150')
+edit other
+edit #
+call IsHex('back', '4150')
+VIM
+    [[ $options == autowrite ]] || changed "$options"
+done
+
+check 'autowrite with :next' -b file original <<'VIM'
+set nohidden autowrite
+call Change('8950', '4150')
+next
+call IsHex('next file')
+VIM
+[[ $skipped -eq 1 ]] || head -c 2 file | cmp -s - <(printf AP)
+result 'autowrite with :next' $?
+
+check ':wall with hidden buffers' -b file <<'VIM'
+set hidden
+call Change('8950', '4150')
+call system('cp original second; cp original third')
+edit second
+Hexmode
+if !b:editHex | Hexmode | endif
+call Change('8950', '4150')
+split third
+if !get(b:, 'editHex') | Hexmode | endif
+call Change('8950', '4150')
+edit new
+call setline(1, 'text')
+wall
+call IsText('new', 'text')
+buffer file
+call IsHex('hidden buffer', '4150')
+undo
+call IsHex('undo in hidden buffer', '8950')
+redo
+VIM
+changed ':wall with hidden buffers 1' file
+changed ':wall with hidden buffers 2' second
+changed ':wall with hidden buffers 3' third
+
+check 'backup, patchmode and undofile' -b file <<'VIM'
+set backup writebackup backupskip= backupdir=. backupext=.bak patchmode=.orig undofile undodir=.
+call Change('8950', '4150')
+write
+call Change('4150', '4250')
+write
+VIM
+same 'patchmode' file.orig
+changed 'backup' file.bak
+
+check 'cpoptions with every flag' -b file <<'VIM'
+set cpo+=aAFW+
+call Change('8950', '4150')
+write! other
+write!
+call IsHex('after :w', '4150')
+call Equal('file name', 'file', bufname('%'))
+VIM
+changed 'cpoptions with every flag'
+
+BEFORE='set cp' check 'the compatible option' <<'VIM'
+edit ++bin file
+call IsHex('opened')
+call Change('8950', '4150')
+write!
+VIM
+changed 'the compatible option'
+
+
+### Mistakes and errors
+
+for change in '1s/8950/89zz/' '1s/8950/895/' '1s/8950/895041/' '2delete' '1,2join' '1s/^0*: //' '1s/^0/1/' '1copy1'; do
+    check "mistake $change" -b file <<VIM
+$change
+let lines = getline(1, '$')
+call Equal(':w has an error', 1, Error('write') =~# 'hexmode: ')
+call Equal(':wall has an error', 1, Error('wall') =~# 'hexmode: ')
+Hexmode
+call Equal('the buffer is the same', lines, getline(1, '$'))
+call Equal('modified', 1, &modified)
+call Equal('modifiable', 1, &modifiable)
+undo
+call IsHex('undo')
+VIM
+    same "mistake $change is not written"
+done
+
+check 'mistakes can be saved with !' -b file <<'VIM'
+2delete _
+write!
+call Equal('zeros', '89504e470d0a1a0a00fffed99f200a61' . repeat('00', 16), Bytes('file')[: 63])
+2delete _
+Hexmode!
+call Equal('left hex mode', 0, b:editHex)
+VIM
+
+check 'a hex dump that is not in hex mode' file <<'VIM'
+silent %!xxd
+call Equal('has an error', 1, Error('write') =~# 'hexmode: ')
+write other
+edit! other
+call setline(1, getline(1) . '.')
+write
+call Equal('dump files can be changed', getline(1), readfile('other')[0])
+VIM
+same 'a hex dump that is not in hex mode'
+
+check 'accepted changes' -b file <<'VIM'
+call setline(1, toupper(getline(1)))
+write
+call setline(1, substitute(getline(1), '  .*', '  other text', ''))
+write
+call setline(1, substitute(getline(1), '  .*', '', ''))
+write
+call append(line('$'), '')
+write
+call Equal('no empty line', 0, getline('$') ==# '')
+VIM
+same 'accepted changes'
+
+for command in write 'write!' wall 'write! other'; do
+    check "$command without xxd" -b file <<VIM
+call Change('8950', '4150')
+let path = \$PATH
+let \$PATH = '/none'
+call Equal('has an error', 1, Error('$command') =~# 'hexmode: ')
+let \$PATH = path
+call IsHex('after the error', '4150')
+call Equal('modified', 1, &modified)
+VIM
+    same "$command without xxd"
+done
+
+check 'xxd is missing when opening' --cmd 'let path = $PATH | let $PATH = "/none"' -b file <<'VIM'
+call Equal('not hex', 0, get(b:, 'editHex'))
+call Equal('modifiable', 1, &modifiable)
+write!
+let $PATH = path
+Hexmode
+call IsHex('second try')
+write!
+VIM
+same 'xxd is missing when opening'
+
+check 'xxd is missing after writing' -b file <<'VIM'
+autocmd BufWritePre * let path = $PATH | let $PATH = '/none'
+call Change('8950', '4150')
+write
+let $PATH = path
+call Equal('text', 0, b:editHex)
+call Equal('filetype', '', &filetype)
+call Equal('modifiable', 1, &modifiable)
+Hexmode
+call IsHex('hex again', '4150')
+VIM
+changed 'xxd is missing after writing'
+
+for target in /proc/none 'none/file' .; do
+    check "a failed write to $target" -b file <<VIM
+call Change('8950', '4150')
+call Equal('has an error', 1, Error('write! $target') !=# '')
+doautocmd CursorHold
+call IsHex('after the error', '4150')
+call Equal('modified', 1, &modified)
+call Equal('modifiable', 1, &modifiable)
+undo
+call IsHex('undo')
+write! copy
+call Equal('has an error again', 1, Error('write! $target') !=# '')
+write
+VIM
+    same "a failed write to $target: copy" copy
+    same "a failed write to $target"
+done
+
+check 'readonly' -R -b file <<'VIM'
+call IsHex('opened')
+call Equal('readonly', 1, &readonly)
+call Change('8950', '4150')
+call Equal(':w has an error', 1, Error('write') =~# 'E45')
+write other
+call Equal('still readonly', 1, &readonly)
+VIM
+same 'readonly'
+changed 'readonly, other file' other
+
+check 'nomodifiable' -M -b file <<'VIM'
+call IsHex('opened')
+call Equal('modifiable', 0, &modifiable)
+set write
+write! other
+call Equal('still nomodifiable', 0, &modifiable)
+Hexmode
+call Equal('nomodifiable after switching', 0, &modifiable)
+VIM
+same 'nomodifiable' other
+
+if [[ $EUID -ne 0 ]]; then
+    check 'no permission' -c '!chmod 400 file' -b file <<'VIM'
+call Change('8950', '4150')
+call Equal('has an error', 1, Error('write') !=# '')
+VIM
+    same 'no permission'
+fi
+
+for options in '-e' '-l 4' '-s 4' '-i' '-E -l 4'; do
+    BEFORE="let g:hexmode_xxd_options = '$options'" check "options that can't be reversed: $options" -b file <<'VIM'
+" Old versions of xxd don't have all options.
+if get(b:, 'editHex')
+    call Equal('has an error', 1, Error('write!') =~# 'can not reverse')
+    call Error('Hexmode!')
+endif
+VIM
+    same "options that can't be reversed: $options"
+done
+
+for options in '-g 1' '-g 4' '-g 0' '-c 8 -u' '-c 32' '-p' '-p -u' '-a' '-E'; do
+    BEFORE="let g:hexmode_xxd_options = '$options'" check "options $options" -b file <<'VIM'
+call Equal('hex mode', 1, b:editHex)
+call setline(1, substitute(getline(1), '89 \?50', '4150', ''))
+let g:hexmode_xxd_options = ''
+write
+Hexmode
+Hexmode
+call IsHex('new options', '4150')
+write
+VIM
+    changed "options $options"
+done
+
+BEFORE="let g:hexmode_xxd_options = '-p'" check 'insert bytes with -p' -b file <<'VIM'
+call setline(1, '0102' . getline(1))
+write
+VIM
+[[ $skipped -eq 1 ]] || { { printf '\1\2'; cat original; } | cmp -s - file; result 'insert bytes with -p' $?; }
+
+
+### Undo
+
+check 'undo and redo' -b file <<'VIM'
+call Change('8950', '4150')
+write
+undo
+call IsHex('undo after :w')
+call Equal('modified', 1, &modified)
+write
+call IsHex('undo and :w')
+undo
+call IsHex('undo after undo and :w')
+write other
+VIM
+same 'undo and redo'
+same 'undo and redo, other file' other
+
+check 'undo after opening' -b file <<'VIM'
+call Error('undo')
+call IsHex('undo')
+VIM
+
+new "$top/expected-content"
+{ printf 'AP'; tail -c +3 original; } > ../expected
+
+# The steps are: text, hex, changed hex, changed text, changed hex.
+step=4
+for keys in '' undo 'undo|undo' 'undo|undo|undo' 'undo|undo|undo|undo'; do
+    for redo in '' '|undo|redo'; do
+        [[ $step -gt 0 || -z $redo ]] || continue
+        check "undo past toggles, step $step$redo" file <<VIM
+Hexmode
+call Step()
+call Change('8950', '4150')
+call Step()
+Hexmode
+call Step()
+Hexmode
+call Step()
+execute '$keys$redo'
+" Before Vim 7.4.785, saving text always adds the final newline.
+if exists('+fixendofline')
+    set nofixeol
+elseif $step == 0 || $step == 3
+    call system('cp ' . ($step >= 2 ? '../expected' : 'original') . ' file')
+    qa!
+endif
+write!
+call Equal('mode', $((step == 1 || step == 2 || step == 4)), get(b:, 'editHex'))
+call Equal('filetype', b:editHex ? 'xxd' : '', &filetype)
+VIM
+        if [[ $step -ge 2 ]]; then
+            changed "undo past toggles, step $step$redo"
+        else
+            same "undo past toggles, step $step$redo"
+        fi
+    done
+    step=$((step - 1))
+done
+
+
+### Switching modes
+
+check 'options are restored' <<'VIM'
+filetype plugin indent on
+syntax on
+call writefile(["a = 1\r", "\u00e9\r"], 'text.ini')
+edit text.ini
+setlocal fileencoding=latin1 syntax=c textwidth=33 expandtab
+write
+let names = ['filetype', 'syntax', 'binary', 'fileencoding', 'fileformat', 'endofline', 'bomb',
+    \ 'textwidth', 'expandtab', 'readonly', 'modifiable', 'modified', 'foldenable', 'cpoptions',
+    \ 'undolevels', 'buftype']
+let before = map(copy(names), 'v:val . "=" . eval("&" . v:val)')
+call Equal('dos', 'dos', &fileformat)
+Hexmode
+call IsHex('hex', '6120')
+call Equal('syntax', 'xxd', &syntax)
+call Equal('binary', 1, &binary)
+write
+Hexmode
+call IsText('text', 'a = 1')
+call Equal('options', before, map(copy(names), 'v:val . "=" . eval("&" . v:val)'))
+write
+call Equal('content', '61203d20310d0ae90d0a', Bytes('text.ini'))
+VIM
+
+check 'options changed in hex mode' -b file <<'VIM'
+setlocal fileencoding=utf-16le fileformat=dos bomb nobinary
+call Change('8950', '4150')
+write
+call IsHex('after :w', '4150')
+setlocal fileencoding=utf-16le fileformat=dos bomb nobinary
+Hexmode
+Hexmode
+write
+VIM
+changed 'options changed in hex mode'
+
+for arguments in '++ff=dos' '++ff=mac' '++enc=utf-8' '++enc=ascii' '++enc=utf-16le' '++enc=cp932'; do
+    check "bytes that Vim converts: $arguments" <<VIM
+edit $arguments file
+Hexmode
+call IsHex('hex')
+write!
+VIM
+    same "bytes that Vim converts: $arguments"
+done
+
+check 'text that is different from the file' <<'VIM'
+autocmd BufReadPost * silent %s/no eol/changed/ | set nomodified
+edit file
+Hexmode
+call Equal('keeps the text', 1, join(getline(1, '$')) =~# 'changed')
+VIM
+
+check 'change the text, then switch' file.txt <<'VIM'
+call setline(1, 'text')
+Hexmode
+call IsHex('hex', '7465 7874')
+call Equal('modified', 1, &modified)
+write
+call Equal('content', '746578740a', Bytes('file.txt'))
+call Change('7465', '5465')
+Hexmode
+call IsText('text', 'Text')
+write
+call Equal('changed content', '546578740a', Bytes('file.txt'))
+VIM
+
+check 'an empty buffer' <<'VIM'
+Hexmode
+call Equal('empty', [''], getline(1, '$'))
+call setline(1, '00000000: 4142')
+write new
+call Equal('content', '4142', Bytes('new'))
+Hexmode
+call IsText('text', 'AB')
+VIM
+
+check 'reload' -b file <<'VIM'
+call Change('8950', '4150')
+edit!
+call IsHex('after :e!')
+call system('printf A > file')
+edit
+call IsHex('changed outside', '41')
+call system('printf BC > file; touch -d 2020-01-01T00:00:00 file')
+set autoread
+checktime
+call IsHex('autoread', '4243')
+write
+call Equal('content', '4243', Bytes('file'))
+doautocmd BufReadPost
+call IsHex('doautocmd', '4243')
+Hexmode
+edit
+call IsHex('reload with binary', '4243')
+VIM
+
+check 'reload a file opened without binary' file <<'VIM'
+Hexmode
+edit!
+call IsHex('after :e!')
+write!
+Hexmode
+call Equal('binary', 0, &binary)
+VIM
+same 'reload a file opened without binary'
+
+for hidden in hidden nohidden; do
+    check "$hidden buffers" -b file <<VIM
+set $hidden
+call Change('8950', '4150')
+write
+edit other
+call IsText('other', '')
+buffer file
+call IsHex('back', '4150')
+write
+bunload
+edit file
+call IsHex('after :bunload', '4150')
+write
+bdelete
+edit ++bin file
+call IsHex('after :bdelete', '4150')
+write
+VIM
+    changed "$hidden buffers"
+done
+
+
+### Windows, folds, marks and cursor
+
+check 'split windows' -b <<'VIM'
+call writefile([repeat('0123456789abcdef', 400)], 'big')
+edit ++bin big
+call cursor(300, 5)
+normal! zt
+let first = winsaveview()
+split
+call cursor(200, 12)
+normal! zt
+let second = winsaveview()
+write
+call Equal('window', second, winsaveview())
+if exists('*win_execute')
+    wincmd p
+    call Equal('other window', [first.lnum, first.col, first.topline], [line('.'), col('.') - 1, line('w0')])
+endif
+call IsHex('split', '3031')
+VIM
+
+check 'marks (#44)' -b <<'VIM'
+call writefile([repeat('0123456789abcdef', 400)], 'big')
+edit ++bin big
+call cursor(20, 12) | normal! ma
+call cursor(30, 14) | normal! mBzz
+normal! Vjj
+execute "normal! \<Esc>"
+let view = winsaveview()
+write
+call Equal('view', view, winsaveview())
+call Equal('mark a', [20, 12], getpos("'a")[1:2])
+call Equal('mark B', [30, 14], getpos("'B")[1:2])
+call Equal('selection', [30, 32], [line("'<"), line("'>")])
+undo
+call cursor(20, 12) | normal! ma
+write
+call Equal('mark a after undo', [20, 12], getpos("'a")[1:2])
+VIM
+
+# The content has the fold markers.
+for fold in 'indent' 'marker' 'expr foldexpr=1' 'expr foldexpr=v:lnum>1' 'manual' 'syntax' 'diff'; do
+    check "folds: $fold" file <<VIM
+call writefile(['a {{{', '  b', '  c {{{', '  d'], 'file')
+edit
+set foldenable foldlevel=0 foldminlines=0 foldmethod=$fold
+if '$fold' ==# 'manual' | 1,3fold | endif
+let view = [&foldenable, &foldmethod]
+Hexmode
+write
+Hexmode
+call Equal('lines', ['a {{{', '  b', '  c {{{', '  d'], getline(1, '\$'))
+Hexmode
+if '$fold' ==# 'manual' | 1,2fold | endif
+write
+call Equal('fold options', view, [&foldenable, &foldmethod])
+call Equal('content', join(['a {{{', '  b', '  c {{{', '  d', ''], "\n"), join(readfile('file', 'b'), "\n"))
+VIM
+done
+
+check 'vimdiff (#39)' -d -b file original <<'VIM'
+windo call IsHex('window ' . winnr())
+1wincmd w
+call Change('8950', '4150')
+diffupdate
+call Equal('difference', 1, diff_hlID(1, 11) > 0)
+write
+call IsHex('after :w', '4150')
+call Equal('diff', 1, &diff)
+2wincmd w
+1diffget
+write! merged
+call IsHex('diffget', '4150')
+VIM
+changed 'vimdiff, first file'
+changed 'vimdiff, merged file' merged
+
+check 'vimdiff and :windo Hexmode (#39)' -d file original <<'VIM'
+windo Hexmode
+windo call IsHex('window ' . winnr())
+1wincmd w
+call Change('8950', '4150')
+wall
+windo call IsHex('after :wall ' . winnr(), winnr() == 1 ? '4150' : '8950')
+windo Hexmode
+windo call Equal('text', 0, b:editHex)
+wall!
+VIM
+changed 'vimdiff and :windo Hexmode'
+
+
+### Other autocommands and plugins
+
+check 'an autocommand that removes whitespace' <<'VIM'
+autocmd BufReadPost * autocmd BufWritePre <buffer> silent! %s/\s\+$//e
+edit ++bin file
+doautocmd BufEnter
+write
+call IsHex('after :w')
+call Equal('modifiable', 1, &modifiable)
+VIM
+same 'an autocommand that removes whitespace'
+
+check 'an autocommand that was added later' -b file <<'VIM'
+autocmd BufWritePre * silent! %s/\s\+$//e
+write
+call IsHex('after :w')
+call Equal('modifiable', 1, &modifiable)
+VIM
+same 'an autocommand that was added later'
+
+check 'the example from :help hex-editing' <<'VIM'
+augroup Binary
+  au!
+  au BufReadPre  * let &bin=1
+  au BufReadPost * if &bin | %!xxd
+  au BufReadPost * set ft=xxd | endif
+  au BufWritePre * if &bin | %!xxd -r
+  au BufWritePre * endif
+  au BufWritePost * if &bin | %!xxd
+  au BufWritePost * set nomod | endif
+augroup END
+edit file
+call IsHex('opened')
+call Change('8950', '4150')
+write
+call IsHex('after :w', '4150')
+VIM
+changed 'the example from :help hex-editing'
+
+check 'help and other special buffers' -b file <<'VIM'
+set binary
+help
+call Equal('buftype', 'help', &buftype)
+call Equal('help', 0, get(b:, 'editHex'))
+VIM
+
+check 'buffers that another plugin writes' <<'VIM'
+autocmd BufReadCmd fake:* call setline(1, 'text') | set nomodified
+autocmd BufWriteCmd fake:* call writefile(getline(1, '$'), 'written') | set nomodified
+edit fake:file
+Hexmode
+call IsHex('viewed as hex', '7465 7874')
+call Equal('modifiable', 0, &modifiable)
+call Equal(':w has an error', 1, Error('write!') =~# 'E382')
+call Equal('not written', 0, filereadable('written'))
+write! copy
+call Equal('copy', ['text'], readfile('copy'))
+Hexmode
+call IsText('text', 'text')
+call Equal('modifiable again', 1, &modifiable)
+call setline(1, 'new')
+Hexmode
+call IsText('not with changes', 'new')
+write
+call Equal('written', ['new'], readfile('written'))
+VIM
+
+check 'encrypted files' <<'VIM'
+if exists('+key')
+    call setline(1, 'secret')
+    silent! set cryptmethod=blowfish2
+    set key=abc
+    Hexmode
+    call IsText('no hex', 'secret')
+    set key=
+    Hexmode
+    set key=abc
+    call Equal('has an error', 1, Error('write new') =~# 'encrypted')
+    call Equal('not written', 0, filereadable('new'))
+endif
+VIM
+
+
+### Opening
+
+BEFORE='let g:hexmode_patterns = "*.bin,*/data/*"' check 'g:hexmode_patterns' <<'VIM'
+call mkdir('data')
+call system('cp file x.bin; cp file data/y; cp file z.txt')
+for name in ['x.bin', 'data/y']
+    execute 'edit' name
+    call IsHex(name)
+    write
+    Hexmode
+    call Equal('binary', 1, &binary)
+    write
+endfor
+edit z.txt
+call Equal('other name', 0, get(b:, 'editHex'))
+edit new.bin
+call IsText('new file', '')
+VIM
+same 'g:hexmode_patterns' x.bin
+same 'g:hexmode_patterns, directory' data/y
+
+check 'several files' -b file original <<'VIM'
+call IsHex('first')
+next
+call IsHex('second')
+VIM
+
+check 'options from before loading' --cmd 'set nomagic ignorecase gdefault' -b file <<'VIM'
+call IsHex('opened')
+call Change('8950', '4150')
+write
+VIM
+changed 'options from before loading'
+
+name=$'a [1] $(touch injected) `touch injected` %#\'"&|;<>*?.bin'
+check 'special characters in the file name' <<'VIM'
+let name = 'a [1] $(touch injected) `touch injected` %#''"&|;<>*?.bin'
+call writefile(readfile('original', 'b'), name, 'b')
+execute 'edit ++bin' fnameescape(name)
+call IsHex('opened')
+call Change('8950', '4150')
+write
+call IsHex('after :w', '4150')
+call Equal('nothing was run', 0, filereadable('injected'))
+VIM
+changed 'special characters in the file name' "$name"
+
+
+### Plugins that come with Vim
+
+if [[ -z "$only" || "plugin" == *"$only"* ]]; then
+    VIMRC=/dev/null check 'find plugins' <<'VIM'
+let list = []
+for extension in split(expand('gz bz2 xz zst'))
+    if exists('#gzip#BufReadPost#*.' . extension) | call add(list, extension) | endif
+endfor
+if exists('#editorconfig') || exists('#nvim.editorconfig') | call add(list, 'editorconfig') | endif
+call writefile(list, '../plugins')
+VIM
+    plugins=$(tr '\n' ' ' < "$top/plugins")
+    echo "Plugins: $plugins"
+fi
+
+for item in gz:gzip bz2:bzip2 xz:xz "zst:zstd -q"; do
+    extension=${item%:*}
+    program=${item#*:}
+    [[ " ${plugins:-} " == *" $extension "* ]] && command -v "${program% *}" > /dev/null || continue
+    VIMRC=/dev/null check "plugin for .$extension (#27, #38)" <<VIM
+call system('cp ' . shellescape('$here/uncompressed.txt') . ' text; $program -c text > text.$extension')
+let first = readfile('text')[0]
+edit text.$extension
+call IsText('opened', first)
+edit ++bin text.$extension
+call IsText('opened with binary', first)
+write
+call Equal('content', readfile('text', 'b'), split(system('$program -dc text.$extension'), "\n", 1))
+" Newer versions of Vim ask a question when saving twice.
+edit
+Hexmode
+call Equal('hex', 1, b:editHex)
+call setline(1, substitute(getline(1), ': ....', ': 4142', ''))
+write!
+call Equal('still hex', 1, b:editHex)
+let content = system('$program -dc text.$extension')
+call Equal('changed content', 'AB' . join(readfile('text', 'b'), "\n")[2:], content)
+VIM
+done
+
+for arguments in '' -b; do
+    # shellcheck disable=SC2086
+    VIMRC=/dev/null check "plugin for .gz: vim $arguments" $arguments "$here/compressed.txt.gz" <<'VIM'
+if exists('#gzip#BufReadPost#*.gz')
+    call Equal('content', 0, get(b:, 'editHex'))
+    call Equal('not compressed', -1, match(getline(1), '[^ -~]'))
+endif
+VIM
+    # shellcheck disable=SC2086
+    VIMRC=/dev/null check "plugin for .tar: vim $arguments" $arguments "$here/tarfile.tar" <<'VIM'
+call Equal('list of files', 1, getline(1) =~# 'tar.vim version')
+call Equal('hex', 0, get(b:, 'editHex'))
+VIM
+    # shellcheck disable=SC2086
+    VIMRC=/dev/null check "plugin for .zip: vim $arguments" $arguments "$here/zipfile.zip" <<'VIM'
+call Equal('list of files', 1, search('file.txt') > 0)
+call Equal('hex', 0, get(b:, 'editHex'))
+VIM
+done
+
+if command -v zip unzip > /dev/null; then
+    VIMRC=/dev/null check 'plugin for .zip: hex mode for a file inside' <<'VIM'
+call writefile(['content'], 'inside')
+call system('zip a.zip inside; rm inside')
+edit a.zip
+call search('^inside')
+execute "normal \<CR>"
+call Equal('opened', 'content', getline(1))
+Hexmode
+call IsHex('hex', '636f')
+silent! call Change('636f', '436f')
+call Error('write!')
+call Equal('archive', "content\n", system('unzip -p a.zip inside'))
+Hexmode
+call IsText('text', 'content')
+VIM
+fi
+
+if [[ " ${plugins:-} " == *" editorconfig "* ]]; then
+    VIMRC=/dev/null check 'plugin editorconfig' <<'VIM'
+call writefile(['root = true', '[*]', 'trim_trailing_whitespace = true', 'insert_final_newline = true',
+    \ 'end_of_line = crlf', 'charset = utf-16le'], '.editorconfig')
+edit ++bin file
+call IsHex('opened')
+write
+call IsHex('after :w')
+write! other
+VIM
+    same 'plugin editorconfig'
+    same 'plugin editorconfig, other file' other
+fi
+
+
+### Highlight (#41)
+
+check 'highlight the same byte in the other column (#41)' -b file <<'VIM'
+function! Highlighted()
+    let line = getline('.')
+    let result = ''
+    for item in filter(getmatches(), 'v:val.group ==# "HexmodeByte"')
+        for column in range(1, strlen(line))
+            if search('\%' . column . 'c\%(' . item.pattern . '\)', 'cnw')
+                let result .= line[column - 1]
+            endif
+        endfor
+    endfor
+    return result
+endfunction
+function! At(column)
+    call cursor(1, a:column)
+    doautocmd CursorMoved
+    return Highlighted()
+endfunction
+let start = matchend(getline(1), ': ')
+call Equal('position', '', At(1))
+call Equal('first digit', '.', At(start + 1))
+call Equal('third digit', 'P', At(start + 3))
+call Equal('fourth digit', 'P', At(start + 4))
+call Equal('space', '', At(start + 5))
+call Equal('second group', 'N', At(start + 6))
+let text = strlen(getline(1)) - 16
+call Equal('text column 1', '89', At(text + 1))
+call Equal('text column 2', '50', At(text + 2))
+call Equal('text column 16', '61', At(text + 16))
+call Equal('gap', '', At(text))
+$
+let text = strlen(getline('$')) - 13
+call Equal('one match', 0, len(getmatches()))
+call cursor(1, start + 3)
+doautocmd CursorMoved
+Hexmode
+call Equal('removed in text mode', 0, len(getmatches()))
+Hexmode
+let g:hexmode_highlight = 0
+call Equal('turned off', '', At(start + 3))
+VIM
+
+
+echo "$pass checks pass"
+echo "$fail checks failed"
+[[ $fail -eq 0 ]]

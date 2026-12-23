@@ -9,18 +9,55 @@ permissions:
   contents: read
 
 jobs:
-  test:
+  vim:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # The first one is the oldest version that the plugin supports.
+        version: [v7.4.001, v7.4.1689, v8.0.1453, v8.1.1401, v8.2.2121, v9.0.0000, v9.1.0000, latest]
+    name: Vim ${{ matrix.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: >
+          docker run --rm --init -v "$PWD:/hexmode:ro" --entrypoint sh "thinca/vim:${{ matrix.version }}" -c
+          'apk add --no-cache bash bzip2 coreutils diffutils python3 unzip xz zip && (apk add --no-cache zstd || true) && /hexmode/test/test'
+
+  neovim:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        version: [v0.5.1, v0.7.2, v0.9.5, v0.10.4, v0.11.7, stable, nightly]
+    name: Neovim ${{ matrix.version }}
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - run: |
           sudo apt-get update
-          sudo apt-get install -y vim neovim xxd zstd unzip
-      - name: Vim with the gzip, zip and tar plugins
-        run: test/test
-      - name: Vim round trips
-        run: test/round-trip
-      - name: Neovim round trips
-        run: VIM_BIN=nvim test/round-trip
+          sudo apt-get install -y xxd zstd zip unzip bzip2 xz-utils
+      - name: Install Neovim
+        env:
+          VERSION: ${{ matrix.version }}
+        run: |
+          mkdir "$HOME/nvim"
+          for name in nvim-linux-x86_64 nvim-linux64; do
+              if curl -fsSL "https://github.com/neovim/neovim/releases/download/$VERSION/$name.tar.gz" | tar xz -C "$HOME/nvim" --strip-components=1; then
+                  break
+              fi
+          done
+          echo "$HOME/nvim/bin" >> "$GITHUB_PATH"
+      - run: VIM_BIN=nvim test/test
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: test/test
+      - run: brew install neovim
+      - run: VIM_BIN=nvim test/test

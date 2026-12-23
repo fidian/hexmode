@@ -4,8 +4,8 @@ Hexmode - Hex editing in Vim
 Edit binary files as hex in Vim or Neovim. The buffer shows the output of `xxd`.
 When you save, the plugin converts it back so the file gets the real bytes.
 
-You need `xxd`, which normally comes with Vim. Some Linux distributions have a
-separate `xxd` package.
+You need Vim 7.4 or newer, or Neovim 0.5 or newer. You also need `xxd`, which
+normally comes with Vim. Some Linux distributions have a separate `xxd` package.
 
 
 Installation
@@ -34,17 +34,32 @@ default mapping. To add one:
 
     nnoremap <leader>h :Hexmode<CR>
 
-Compare two files as hex with `vim -d -b file1 file2`.
+Compare two files as hex with `vim -d -b file1 file2`. If they are open already,
+use `:windo Hexmode`, because `:Hexmode` only changes the current window.
+
+The byte under the cursor is highlighted in the other column. This also works
+for the visual selection.
 
 Things to know when editing:
 
 * Change the hex digits. Changes in the text column on the right are ignored.
-* Change bytes in place. Every line starts with its position in the file, so
-  deleting one in the middle writes zeros instead, and an added line needs a correct
-  position. To insert or remove bytes, leave hex mode first.
-* If the conversion fails, the file is not written and you see an error message.
+* Change bytes in place. Every line starts with its position in the file. You can
+  add and delete bytes at the end of the file. To do that in other places, leave
+  hex mode first.
+* If a line has wrong digits or a wrong position, the file is not written and you
+  see an error message. `:w!` writes it anyway. Then `xxd` skips what it doesn't
+  understand and fills gaps with zeros. `:Hexmode!` does the same when leaving
+  hex mode.
+* `:w` always writes the real bytes, but a range such as `:1,5w file` and a pipe
+  such as `:w !command` use the hex dump as text. That includes
+  `:w !sudo tee %`, which damages the file. `:noautocmd w` does too.
+* After a crash, recover with `vim -b -r file`. Without `-b` you get the hex dump
+  as text.
 * Compressed files that Vim's gzip plugin handles are not shown as hex.
-* 'undofile' is turned off for buffers that were in hex mode.
+* Files inside of archives and remote files can be viewed as hex, but not changed.
+* Encrypted files (`:X`) can't be shown as hex.
+* 'undofile' is turned off for buffers that were in hex mode, and saving removes
+  folds that you made by hand.
 
 
 Options
@@ -63,12 +78,20 @@ Pass options to `xxd`. This becomes part of a shell command.
 Files opened with options that `xxd` can't reverse, such as `-e` or `-l`, can be
 viewed but not saved.
 
+Turn off the highlight for the byte under the cursor:
+
+    let g:hexmode_highlight = 0
+
+Or change its color:
+
+    highlight link HexmodeByte Search
+
 
 Development
 -----------
 
-Run the tests with `test/test` and `test/round-trip`. Use
-`VIM_BIN=nvim test/round-trip` for Neovim.
+Run the tests with `test/test`, or `VIM_BIN=nvim test/test` for Neovim. They need
+Bash and Python 3.
 
 
 Credits and License
