@@ -43,17 +43,18 @@ result() {
 }
 
 # Usage: check DESCRIPTION [VIM_ARGUMENTS...] <<< SCRIPT
-# Runs the script BEFORE before the plugin is loaded.
+# Runs the script BEFORE before the plugin is loaded. Set QUITS=1 when the script
+# ends Vim.
 count=0
 check() {
-    local name=$1 line ended=0
+    local name=$1 line ended=0 complete=${QUITS:-0}
     shift
     skipped=1
     [[ "$name" == *"$only"* ]] || return 1
     skipped=0
     count=$((count + 1))
     new "$top/$count"
-    cat > script.vim
+    { cat; echo "call Result('complete')"; } > script.vim
     echo "${BEFORE:-}" > before.vim
     local command=("$VIM_BIN" -Nu NONE -es)
     if [[ -n "${VIMRC:-}" ]]; then
@@ -69,12 +70,13 @@ check() {
             case $line in
                 pass) pass=$((pass + 1)) ;;
                 end) ended=1 ;;
+                complete) complete=1 ;;
                 *) fail=$((fail + 1)); echo "FAIL: $name: ${line#FAIL }" ;;
             esac
         done < out
     fi
-    [[ $ended -eq 1 ]]
-    result "$name: Vim did not run or did not end normally" $?
+    [[ $ended -eq 1 && $complete -eq 1 ]]
+    result "$name: Vim stopped early" $?
 }
 
 # Usage: same DESCRIPTION [FILE] [EXPECTED]
@@ -119,7 +121,7 @@ same ':w otherfile keeps the file'
 changed ':w otherfile' other
 
 for command in wq x 'wq!' 'x!' wqall xall 'exit' 'saveas other | q'; do
-    check ":$command" -b file <<VIM
+    QUITS=1 check ":$command" -b file <<VIM
 call Change('8950', '4150')
 $command
 call Result('FAIL did not quit')
@@ -132,7 +134,7 @@ VIM
     fi
 done
 
-check ':update and :x without a change' -b file <<'VIM'
+QUITS=1 check ':update and :x without a change' -b file <<'VIM'
 let time = getftime('file')
 update
 call IsHex('after :update')
@@ -449,7 +451,7 @@ step=4
 for keys in '' undo 'undo|undo' 'undo|undo|undo' 'undo|undo|undo|undo'; do
     for redo in '' '|undo|redo'; do
         [[ $step -gt 0 || -z $redo ]] || continue
-        check "undo past toggles, step $step$redo" file <<VIM
+        QUITS=1 check "undo past toggles, step $step$redo" file <<VIM
 Hexmode
 call Step()
 call Change('8950', '4150')

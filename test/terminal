@@ -57,6 +57,13 @@ class Vim:
             os.write(self.terminal, item.encode())
             self.read(0.25)
 
+    def expect(self, text):
+        for _ in range(100):
+            if text.encode() in self.output:
+                return
+            self.read(0.05)
+        raise AssertionError('%s is missing: %r' % (text, self.output[-100:]))
+
     def get(self, expression):
         """Ask Vim for the value of an expression."""
         self.count += 1
@@ -148,7 +155,9 @@ def _(vim, directory):
     with open(os.path.join(directory, 'file'), 'wb') as handle:
         handle.write(b'other content')
     os.utime(os.path.join(directory, 'file'), (1, 1))
-    vim.type(':set noautoread\r', ':w\r', 'n', '\r')
+    vim.type(':set noautoread\r', ':w\r')
+    vim.expect('(y/n)?')
+    vim.type('n', '\r')
     equal('file', b'other content', content(directory))
     vim.is_hex('4150')
 
