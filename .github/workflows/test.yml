@@ -62,10 +62,13 @@ jobs:
       - name: Show crashes
         if: failure()
         run: |
-          sleep 20
-          for file in ~/Library/Logs/DiagnosticReports/*; do
-              echo "$file"
-              grep -o '"asi".\{0,300\}\|"symbol":"[^"]*"' "$file" | head -n 40
+          grep -ohE '"(symbol|asi)" ?: ?[^,]*|terminating[^"]*|"libsystem_c.dylib" ?: ?[^]]*' ~/Library/Logs/DiagnosticReports/vim* | head -n 40
+          cd "$(mktemp -d)"
+          printf 'abc 4567 abcd\nline\n' > a
+          printf 'xbc 4567 abcd\nline\n' > b
+          for command in 'call diff_hlID(1, 1)' 'call diff_hlID(1, 11)' 'diffupdate' '2wincmd w | 1diffget'; do
+              echo "No plugin: $command"
+              vim -Nu NONE -i NONE -n -es -d a b -c "$command" -c 'qa!' < /dev/null || echo "exit code $?"
           done
       - run: brew install neovim
       - run: VIM_BIN=nvim test/test
