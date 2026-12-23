@@ -62,13 +62,33 @@ jobs:
       - name: Show crashes
         if: failure()
         run: |
-          grep -ohE '"(symbol|asi)" ?: ?[^,]*|terminating[^"]*|"libsystem_c.dylib" ?: ?[^]]*' ~/Library/Logs/DiagnosticReports/vim* | head -n 40
+          here=$PWD
           cd "$(mktemp -d)"
-          printf 'abc 4567 abcd\nline\n' > a
-          printf 'xbc 4567 abcd\nline\n' > b
-          for command in 'call diff_hlID(1, 1)' 'call diff_hlID(1, 11)' 'diffupdate' '2wincmd w | 1diffget'; do
-              echo "No plugin: $command"
-              vim -Nu NONE -i NONE -n -es -d a b -c "$command" -c 'qa!' < /dev/null || echo "exit code $?"
+          sed -n "/^check 'vimdiff (#39)'/,/^VIM/p" "$here/test/cases" | sed '1d;$d' > all.vim
+          run() {
+              rm -f ended
+              printf '\x89PNG\r\n\x1a\n\0\xff\xfe\xd9\x9f \nabc\nno eol, and more than two lines' > original
+              cp original file
+              vim -Nu NONE -es -i NONE -n --cmd 'set encoding=utf-8' --cmd "source $here/test/helper.vim" "$@" -c 'qa!' < /dev/null
+              echo "exit code $?"
+          }
+          for ((i = 1; i <= $(wc -l < all.vim); i++)); do
+              head -n "$i" all.vim > k.vim
+              tail -n 1 k.vim
+              run --cmd "source $here/plugin/hexmode.vim" -d -b file original -S k.vim
           done
+          echo "Without the plugin"
+          cat > plain.vim <<'VIM'
+          %!xxd
+          2wincmd w
+          %!xxd
+          1wincmd w
+          call setline(1, 'a')
+          diffupdate
+          call diff_hlID(1, 11)
+          2wincmd w
+          1diffget
+          VIM
+          run -d -b file original -S plain.vim
       - run: brew install neovim
       - run: VIM_BIN=nvim test/test
