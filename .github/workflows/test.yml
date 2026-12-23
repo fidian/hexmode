@@ -59,5 +59,13 @@ jobs:
         with:
           persist-credentials: false
       - run: test/test
+      - name: Show crashes
+        if: failure()
+        run: |
+          sleep 20
+          for file in ~/Library/Logs/DiagnosticReports/*; do
+              echo "$file"
+              grep -o '"asi".\{0,300\}\|"symbol":"[^"]*"' "$file" | head -n 40
+          done
       - run: brew install neovim
       - run: VIM_BIN=nvim test/test

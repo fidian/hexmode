@@ -3,7 +3,7 @@
 # Runs all tests. Set VIM_BIN to test another editor, such as "nvim".
 
 cd "${0%/*}" || exit 1
-"${VIM_BIN:-vim}" --version | head -n 2
+"${VIM_BIN:-vim}" --version | head -n 4
 status=0
 ./round-trip || status=1
 ./cases || status=1
