@@ -63,35 +63,24 @@ jobs:
         if: failure()
         run: |
           set +e
-          here=$PWD
           cd "$(mktemp -d)"
-          sed -n "/^check 'vimdiff (#39)'/,/^VIM/p" "$here/test/cases" | sed '1d;$d' > all.vim
+          printf '\x89PNG\r\n\x1a\n\0\xff\xfe\xd9\x9f \nabc\nno eol, and more than two lines' > original
+          xxd original > dump
+          cp original file
+          cp dump dump2
           run() {
-              rm -f ended
-              printf '\x89PNG\r\n\x1a\n\0\xff\xfe\xd9\x9f \nabc\nno eol, and more than two lines' > original
-              cp original file
-              vim -Nu NONE -es -i NONE -n --cmd 'set encoding=utf-8' --cmd "source $here/test/helper.vim" "$@" -c 'qa!' < /dev/null
+              echo "$1: $2"
+              printf '%b\n' "$2" > k.vim
+              perl -e 'alarm shift; exec @ARGV' 5 "$1" -Nu NONE -es -i NONE -n -d $3 -S k.vim -c 'qa!' < /dev/null
               echo "exit code $?"
           }
-          echo "Without the plugin"
-          cat > plain.vim <<'VIM'
-          %!xxd
-          2wincmd w
-          %!xxd
-          1wincmd w
-          call setline(1, 'a')
-          diffupdate
-          call diff_hlID(1, 11)
-          2wincmd w
-          1diffget
-          VIM
-          run -d -b file original -S plain.vim
-          echo "Only one change"
-          printf 'call setline(1, "a")\ndiffupdate\n' > plain.vim
-          run -d file original -S plain.vim
-          printf 'call setline(1, "a")\ndiffupdate\ndiffupdate\n' > plain.vim
-          run -d -b file original -S plain.vim
-          printf 'redraw\n%%!xxd\nredraw\ndiffupdate\ncall setline(1, "a")\ndiffupdate\n' > plain.vim
-          run -d -b file original -S plain.vim
+          brew install -q vim > /dev/null 2>&1
+          for vim in /usr/bin/vim "$(brew --prefix)/bin/vim"; do
+              run "$vim" 'call setline(1, "a")\ndiffupdate' '-b file original'
+              run "$vim" 'call setline(1, "a")\ndiffupdate' 'dump dump2'
+              run "$vim" 'call setline(1, substitute(getline(1), "8950", "4150", ""))\ndiffupdate' 'dump dump2'
+              run "$vim" 'windo silent %!xxd\n1wincmd w\ncall setline(1, substitute(getline(1), "8950", "4150", ""))\ndiffupdate' '-b file original'
+              run "$vim" 'windo silent %delete _ | call setline(1, "x") | silent 0read dump | silent $delete _\n1wincmd w\ncall setline(1, substitute(getline(1), "8950", "4150", ""))\ndiffupdate' '-b file original'
+          done
       - run: brew install neovim
       - run: VIM_BIN=nvim test/test

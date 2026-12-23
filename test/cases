@@ -21,7 +21,7 @@ trap 'rm -rf "$top"' EXIT
 export HOME=$top XDG_CONFIG_HOME=$top/config XDG_STATE_HOME=$top/state XDG_DATA_HOME=$top/data
 
 # macOS doesn't have this command.
-command -v timeout > /dev/null || timeout() { shift; "$@"; }
+command -v timeout > /dev/null || timeout() { perl -e 'alarm shift; exec @ARGV' "$@"; }
 
 # Usage: new DIRECTORY
 new() {

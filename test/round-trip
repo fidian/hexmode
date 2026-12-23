@@ -16,7 +16,7 @@ trap 'rm -rf "$dir"' EXIT
 cd "$dir" || exit 1
 
 # macOS doesn't have this command.
-command -v timeout > /dev/null || timeout() { shift; "$@"; }
+command -v timeout > /dev/null || timeout() { perl -e 'alarm shift; exec @ARGV' "$@"; }
 
 # Not valid UTF-8, has CR LF, LF and NUL, and does not end in a newline.
 printf '\x89PNG\r\n\x1a\n\0\xff\xfe\xd9\x9f\nabc\nno eol' > original
