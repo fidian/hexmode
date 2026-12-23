@@ -1,0 +1,26 @@
+name: Test
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y vim neovim xxd zstd unzip
+      - name: Vim with the gzip, zip and tar plugins
+        run: test/test
+      - name: Vim round trips
+        run: test/round-trip
+      - name: Neovim round trips
+        run: VIM_BIN=nvim test/round-trip

@@ -1,0 +1,157 @@
+#!/usr/bin/env bash
+
+# Checks that hexmode never damages a file. Runs Vim without a terminal.
+#
+# VIM_BIN - The editor to test, such as "nvim". Defaults to "vim".
+# PLUGIN  - The plugin to test. Defaults to the one in this repository.
+
+cd "${0%/*}" || exit 1
+VIM_BIN=${VIM_BIN:-vim}
+PLUGIN=${PLUGIN:-$PWD/../plugin/hexmode.vim}
+pass=0
+fail=0
+dir=$(mktemp -d)
+trap 'rm -rf "$dir"' EXIT
+cd "$dir" || exit 1
+
+# Not valid UTF-8, has CR LF, LF and NUL, and does not end in a newline.
+printf '\x89PNG\r\n\x1a\n\0\xff\xfe\xd9\x9f\nabc\nno eol' > original
+
+# Usage: edit VIM_ARGUMENTS...
+# Starts with a fresh copy of "original" in "file". Clears "out".
+edit() {
+    cp original file
+    rm -f out copy
+    run "$@"
+}
+
+run() {
+    timeout 60 "$VIM_BIN" -Nu NONE -i NONE -n -es --cmd "${BEFORE:-}" --cmd "source $PLUGIN" \
+        --cmd 'command Out call writefile([getline(1)], "out")' "$@" < /dev/null &> /dev/null
+}
+
+result() {
+    if [[ "$2" -eq 0 ]]; then
+        pass=$((pass + 1))
+    else
+        echo "FAIL: $1"
+        fail=$((fail + 1))
+    fi
+}
+
+# Usage: same DESCRIPTION [FILE]
+same() {
+    cmp -s original "${2:-file}"
+    result "$1" $?
+}
+
+# Usage: out DESCRIPTION EXPECTED
+# Compares the start of the first line in "out".
+out() {
+    local line=""
+    [[ -f out ]] && IFS= read -r line < out
+    [[ "$line" == "$2"* ]]
+    result "$1" $?
+}
+
+roundTrips() {
+    edit -b file -c wq
+    same "$1: vim -b"
+    edit -b file -c Hexmode -c w -c Hexmode -c wq
+    same "$1: vim -b and toggle"
+    edit file -c Hexmode -c wq
+    same "$1: :Hexmode (#42, #45)"
+    edit file -c 'set nofixeol' -c Hexmode -c w -c Hexmode -c 'w!' -c Hexmode -c wq
+    same "$1: :Hexmode and toggle"
+}
+
+hex='00000000: 8950 4e47'
+
+roundTrips "mixed content"
+mv original mixed
+i=0
+for content in '' '\n' '\n\n' 'x' '\0' '\n\0' 'a\r\nb\r\n' 'a\r\nb' '\xef\xbb\xbfa\nb' '\xff\xfea\0\n\0'; do
+    i=$((i + 1))
+    # shellcheck disable=SC2059
+    printf "$content" > original
+    roundTrips "content $i"
+done
+for ((i = 0; i < 256; i++)); do printf "\\x$(printf %02x "$i")"; done > original
+roundTrips "all bytes"
+head -c 200000 /dev/urandom > original
+roundTrips "random bytes"
+mv mixed original
+
+edit -b file -c 'call setline(1, substitute(getline(1), "8950", "4150", ""))' -c 'w! copy' -c 'q!'
+{ printf A; tail -c +2 original; } | cmp -s - copy
+result "edited byte is saved" $?
+same "writing a copy does not change the file"
+
+cp original x.bin
+BEFORE='let g:hexmode_patterns = "*.bin"' edit x.bin -c Out -c wq
+out "g:hexmode_patterns converts when opening" "$hex"
+same "g:hexmode_patterns" x.bin
+
+# Undo
+edit -b file -c 'silent! undo' -c Out -c 'w!' -c 'q!'
+out "undo after opening keeps the hex dump" "$hex"
+same "undo after opening"
+edit file -c Hexmode -c undo -c 'set nofixeol' -c 'w!' -c 'q!'
+same "undo past entering hex mode"
+edit -b file -c Hexmode -c undo -c 'w!' -c 'q!'
+same "undo past leaving hex mode"
+edit file -c Hexmode -c Hexmode -c Hexmode -c 'undo | undo' -c 'w!' -c redo -c 'w!' -c 'q!'
+same "undo and redo past several toggles"
+edit file --cmd 'set undolevels=3' -c Hexmode -c 'for i in range(9) | call setline(2, getline(2)) | let &ul = &ul | endfor' -c 'silent! undo 0' -c 'w!' -c 'q!'
+same "undo with forgotten changes"
+edit file --cmd 'set undolevels=-1' -c Hexmode -c 'w!' -c 'q!'
+same "undo disabled"
+edit --cmd 'set undofile undodir=.' file -c Hexmode -c 'w!' -c 'q!'
+run --cmd 'set undofile undodir=.' file -c 'silent! undo' -c 'set nofixeol' -c 'w!' -c 'q!'
+same "undo file"
+
+# Failed writes
+edit -b file -c 'silent! w! /proc/none' -c 'silent! undo' -c 'w! copy' -c 'q!'
+same "undo after a failed write" copy
+edit -b file -c 'silent! w! /proc/none' -c 'doautocmd CursorHold' -c Out -c 'w! copy' -c 'q!'
+out "hex dump is shown after a failed write" "$hex"
+same "write after a failed write" copy
+
+# xxd problems
+# shellcheck disable=SC2016
+edit -b file -c 'let $PATH = "/none"' -c 'w!' -c 'q!'
+same "xxd is missing when saving"
+# shellcheck disable=SC2016
+edit --cmd 'let path = $PATH | let $PATH = "/none"' -b file -c 'let $PATH = path' -c 'w!' -c 'q!'
+same "xxd is missing when opening"
+for options in '-g 1' '-c 8 -u' '-p' '-e' '-l 4' '-s 4' '-i'; do
+    edit --cmd "let g:hexmode_xxd_options = '$options'" -b file -c 'w!' -c 'q!'
+    same "xxd options $options"
+done
+edit -b file -c 'let g:hexmode_xxd_options = "-p"' -c 'w!' -c 'q!'
+same "xxd options changed while editing"
+
+# Everything else
+edit -b file -c 'e!' -c 'doautocmd BufReadPost' -c Out -c 'w!' -c 'q!'
+out "reload and :doautocmd" "$hex"
+same "reload and :doautocmd"
+printf '%0100d' 0 > marks
+run -b marks -c 'call cursor(5, 1)' -c 'mark a' -c w -c "call writefile([line(\"'a\")], 'out')" -c q
+out "marks are kept when saving (#44)" 5
+edit -b file -c 'setlocal ro noma' -c 'Hexmode' -c 'call writefile([&ro . &ma . &mod], "out")' -c 'q!'
+out "readonly, modifiable and modified are kept" 100
+# shellcheck disable=SC2016
+name='a [1] $(touch injected) `x` %#.bin'
+cp original "$name"
+run -b "$name" -c wq
+same "special characters in the file name" "$name"
+[[ ! -e injected ]]
+result "file name is not run by the shell" $?
+cp original second
+edit -b -d file second -c 'windo call writefile([getline(1)], "out" . winnr())' -c 'qa!'
+grep -q "^$hex" out1 && grep -q "^$hex" out2
+result "vimdiff shows both files as hex (#39)" $?
+
+echo "$pass round trip tests pass"
+echo "$fail round trip tests failed"
+[[ $fail -eq 0 ]]

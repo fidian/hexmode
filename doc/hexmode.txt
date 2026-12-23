@@ -25,7 +25,7 @@ warnings, and more.
 The hexmode plugin improves the use of xxd to edit hex files by
 adding a mapping and command to easily toggle back and forth between
 hex and non-hex mode, and automating tasks like converting back from
-the hex-filtered form before saving a file.sh inherit $@
+the hex-filtered form before saving a file.
 
 
 
@@ -58,6 +58,15 @@ for the xxd program, E.g.,
 >
     let g:hexmode_xxd_options = '-g 1'
 <
+The value becomes part of a shell command.  Files that are opened with
+options that xxd can't reverse, such as -e or -l, can be viewed but not
+saved.
+
+Change the hex digits; changes in the text column are ignored.  Change
+bytes in place, because every line starts with its position in the file.
+If the conversion fails, the file is not written.  'undofile' is turned
+off for buffers that were in hex mode.
+
 =====================================================================
 DEVELOPMENT                                      *HexmodeDevelopment*
 
