@@ -37,7 +37,7 @@ result() {
         pass=$((pass + 1))
     else
         echo "FAIL: $1"
-        [[ ! -s log ]] || tail -n 5 log | cut -c 1-500
+        [[ ! -s log ]] || tail -n 20 log | cut -c 1-500
         fail=$((fail + 1))
     fi
 }
@@ -81,7 +81,11 @@ check() {
 same() {
     [[ $skipped -eq 0 ]] || return
     cmp -s "${3:-original}" "${2:-file}"
-    result "$1" $?
+    local code=$?
+    if [[ $code -ne 0 ]]; then
+        { echo "expected:"; xxd "${3:-original}"; echo "but got:"; xxd "${2:-file}"; } 2>&1 | head -n 20 > log
+    fi
+    result "$1" $code
 }
 
 # Creates the file "changed", which is what the function Change makes.
@@ -273,6 +277,17 @@ write
 call Equal('dump files can be changed', getline(1), readfile('other')[0])
 VIM
 same 'a hex dump that is not in hex mode'
+
+check 'a mistake in a large file' <<'VIM'
+call writefile([repeat('0123456789abcdef', 5000)], 'big')
+edit ++bin big
+2500s/3031/4142/
+call append(3000, '')
+write
+call Equal('changed', '4142', Bytes('big')[2499 * 32 : 2499 * 32 + 3])
+4500s/: ..../: 41zz/
+call Equal('line number', 'line 4500.', matchstr(Error('write'), 'line \d\+\.'))
+VIM
 
 check 'accepted changes' -b file <<'VIM'
 call setline(1, toupper(getline(1)))

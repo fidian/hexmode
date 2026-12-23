@@ -274,16 +274,27 @@ function! s:FindMistake(dump, check)
     endif
     let l:index = 0
     let l:number = 0
-    for l:line in a:dump
-        let l:number += 1
-        if l:line =~# '^\s*$'
+    for l:start in range(0, len(a:dump) - 1, 1000)
+        " Comparing many lines at once is a lot faster.
+        let l:part = a:dump[l:start : l:start + 999]
+        if l:part ==# a:check[l:index : l:index + 999]
+            let l:index += len(l:part)
+            let l:number += len(l:part)
             continue
         endif
-        let l:other = get(a:check, l:index, '')
-        if l:line !=# l:other && s:Digits(l:line) !=? s:Digits(l:other)
-            return l:number
-        endif
-        let l:index += 1
+        for l:line in l:part
+            let l:number += 1
+            if l:line =~# '^\s*$'
+                continue
+            endif
+            let l:other = get(a:check, l:index, '')
+            if l:line !=# l:other && s:Digits(l:line) !=? s:Digits(l:other)
+                " Old versions of xxd write to the wrong place after a mistake.
+                let l:wrong = match(map(copy(a:dump), 's:Digits(v:val)'), '[^:[:xdigit:]]') + 1
+                return l:wrong ? l:wrong : l:number
+            endif
+            let l:index += 1
+        endfor
     endfor
     return l:index < len(a:check) ? l:number : 0
 endfunction
