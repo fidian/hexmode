@@ -21,7 +21,9 @@ trap 'rm -rf "$top"' EXIT
 export HOME=$top XDG_CONFIG_HOME=$top/config XDG_STATE_HOME=$top/state XDG_DATA_HOME=$top/data
 
 # macOS doesn't have this command.
-command -v timeout > /dev/null || timeout() { perl -e 'alarm shift; exec @ARGV' "$@"; }
+command -v timeout > /dev/null || timeout() {
+    python3 -c 'import subprocess, sys; sys.exit(subprocess.run(sys.argv[2:], timeout=float(sys.argv[1])).returncode)' "$@"
+}
 
 # Usage: new DIRECTORY
 new() {
@@ -674,6 +676,13 @@ call Equal('content', join(['a {{{', '  b', '  c {{{', '  d', ''], "\n"), join(r
 VIM
 done
 
+# The Vim 9.1.1752 that comes with macOS crashes here, even without this plugin.
+if [[ -n "$only" && "vimdiff (#39)" != *"$only"* ]]; then
+    :
+elif ! timeout 10 "$VIM_BIN" -Nu NONE -i NONE -n -es -d "$here/test" "$here/cases" -c 'call setline(1, "a")' \
+    -c diffupdate -c 'qa!' < /dev/null &> /dev/null; then
+    echo "Skipped vimdiff because :diffupdate crashes this version of Vim"
+else
 check 'vimdiff (#39)' -d -b file original <<'VIM'
 windo call IsHex('window ' . winnr())
 1wincmd w
@@ -690,6 +699,7 @@ call IsHex('diffget', '4150')
 VIM
 changed 'vimdiff, first file'
 changed 'vimdiff, merged file' merged
+fi
 
 check 'vimdiff and :windo Hexmode (#39)' -d file original <<'VIM'
 windo Hexmode

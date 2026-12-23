@@ -9,6 +9,11 @@
 cd "${0%/*}" || exit 1
 VIM_BIN=${VIM_BIN:-vim}
 PLUGIN=${PLUGIN:-$PWD/../plugin/hexmode.vim}
+# Vim on Windows doesn't know the paths that Git Bash uses.
+if command -v cygpath > /dev/null; then
+    PLUGIN=$(cygpath -m "$PLUGIN")
+    unset SHELL
+fi
 pass=0
 fail=0
 dir=$(mktemp -d)
@@ -16,7 +21,9 @@ trap 'rm -rf "$dir"' EXIT
 cd "$dir" || exit 1
 
 # macOS doesn't have this command.
-command -v timeout > /dev/null || timeout() { perl -e 'alarm shift; exec @ARGV' "$@"; }
+command -v timeout > /dev/null || timeout() {
+    python3 -c 'import subprocess, sys; sys.exit(subprocess.run(sys.argv[2:], timeout=float(sys.argv[1])).returncode)' "$@"
+}
 
 # Not valid UTF-8, has CR LF, LF and NUL, and does not end in a newline.
 printf '\x89PNG\r\n\x1a\n\0\xff\xfe\xd9\x9f\nabc\nno eol' > original

@@ -54,33 +54,30 @@ jobs:
 
   macos:
     runs-on: macos-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - run: test/test
-      - name: Show crashes
-        if: failure()
-        run: |
-          set +e
-          cd "$(mktemp -d)"
-          printf '\x89PNG\r\n\x1a\n\0\xff\xfe\xd9\x9f \nabc\nno eol, and more than two lines' > original
-          xxd original > dump
-          cp original file
-          cp dump dump2
-          run() {
-              echo "$1: $2"
-              printf '%b\n' "$2" > k.vim
-              perl -e 'alarm shift; exec @ARGV' 5 "$1" -Nu NONE -es -i NONE -n -d $3 -S k.vim -c 'qa!' < /dev/null
-              echo "exit code $?"
-          }
-          brew install -q vim > /dev/null 2>&1
-          for vim in /usr/bin/vim "$(brew --prefix)/bin/vim"; do
-              run "$vim" 'call setline(1, "a")\ndiffupdate' '-b file original'
-              run "$vim" 'call setline(1, "a")\ndiffupdate' 'dump dump2'
-              run "$vim" 'call setline(1, substitute(getline(1), "8950", "4150", ""))\ndiffupdate' 'dump dump2'
-              run "$vim" 'windo silent %!xxd\n1wincmd w\ncall setline(1, substitute(getline(1), "8950", "4150", ""))\ndiffupdate' '-b file original'
-              run "$vim" 'windo silent %delete _ | call setline(1, "x") | silent 0read dump | silent $delete _\n1wincmd w\ncall setline(1, substitute(getline(1), "8950", "4150", ""))\ndiffupdate' '-b file original'
-          done
       - run: brew install neovim
       - run: VIM_BIN=nvim test/test
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    env:
+      SHELL: ""
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: choco install -y --no-progress vim neovim
+      - name: Vim
+        run: VIM_BIN=$(ls /c/tools/vim/vim*/vim.exe) test/round-trip
+      - name: Neovim
+        if: always()
+        run: VIM_BIN=$(ls /c/tools/neovim/*/bin/nvim.exe) test/round-trip
